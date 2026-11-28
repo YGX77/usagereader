@@ -1,41 +1,72 @@
-# usagereader
+# Claude Usage (usagereader)
 
-Reads your Claude Code usage logs (`~/.claude/projects/**/*.jsonl`), prices every
-API call in USD, and graphs **tokens vs. dollars**: in the terminal or as an
-interactive HTML report. One file, Python 3.8+ standard library only.
+A dark-mode dashboard that reads **every Claude chat on your computer** and shows
+what it cost in **USD vs. tokens**, with filters, live refresh and graphs.
 
-## Usage
+## Get the .exe
+
+**Download:** GitHub → *Actions* → *Build executables* → latest run → *Artifacts* →
+`ClaudeUsage-windows.exe` (also macOS and Linux builds). Pushing a tag like `v2.0.0`
+attaches them to a GitHub Release.
+
+**Or build it yourself on Windows:** install Python 3.9+ from python.org, then run
+`build_exe.bat`. The exe ends up in `dist\ClaudeUsage.exe`.
+
+Double-click `ClaudeUsage.exe`. A small console window starts a local server and
+your browser opens `http://127.0.0.1:8765`. Close the console window to quit.
+(Windows SmartScreen may warn on first run because the exe isn't code-signed:
+*More info → Run anyway*.)
+
+## What it reads
+
+| Source | Where | Accuracy |
+|---|---|---|
+| Claude Code (CLI, IDE, desktop app) | `~/.claude/projects`, `~/.config/claude/projects`, `$CLAUDE_CONFIG_DIR`, Claude desktop app data folders | exact tokens from the logs |
+| claude.ai chats | import your data export (*Settings → Privacy → Export data*), via the **Import claude.ai** button | **estimated**: the export has no token counts (≈4 chars/token, each reply re-reads the chat so far), priced as a model you pick |
+
+## Dashboard
+
+- **Refresh** button (or press `R`) plus **auto-refresh** (15 s – 5 min). It only
+  re-parses log files that changed, so it stays fast.
+- **Filters:** Today / 7D / 30D / 90D / All, custom date range, source, model,
+  project, chat search, and click any chat, model or project to drill in.
+  Filters are remembered.
+- **Charts:** USD (bars) vs tokens (line), daily / weekly / monthly / cumulative;
+  tokens by type; where the money goes (input / output / cache write / cache read);
+  cost vs tokens per model; cost per project; tokens-vs-USD scatter per chat.
+- **Tables:** every chat and every model, sortable, with $ per 1M tokens.
+- Toggle whether cache reads count as tokens (they're cheap but huge).
+
+## Command line (Python 3.9+, no dependencies)
 
 ```bash
-python3 usagereader.py              # daily table + USD/token bar graph
-python3 usagereader.py monthly
-python3 usagereader.py model        # which models cost the most
-python3 usagereader.py session
-python3 usagereader.py project
-python3 usagereader.py html --open  # interactive Chart.js report -> claude-usage.html
-python3 usagereader.py json         # raw aggregated data
+python3 usagereader.py                 # dashboard (same as the exe)
+python3 usagereader.py daily           # terminal table + bar graph
+python3 usagereader.py model           # also: monthly, chat, project
+python3 usagereader.py html            # standalone HTML snapshot (works offline)
+python3 usagereader.py json
+python3 usagereader.py --import claude-export.zip
 ```
 
-Options: `--since 2026-11-01`, `--until 20261130`, `--dir PATH` (extra log dir),
-`--utc`, `--prices prices.json`, `-o report.html`, `-w 40` (bar width).
-
-## HTML report
-
-- Daily / monthly / cumulative **USD (bars) vs tokens (line)** on dual axes
-- Tokens by type (input, output, cache write, cache read) per day
-- Cost split by token type, cost vs tokens per model, tokens-vs-USD scatter per session
-- KPIs: total cost, total tokens, average $ per 1M tokens, cache savings
+Options: `--since/--until YYYY-MM-DD`, `--dir PATH`, `--port 8765`, `--no-browser`,
+`--chat-model claude-opus-5-5`, `--prices prices.json`, `--utc`.
+The exe accepts the same arguments.
 
 ## Pricing
 
-Prices (USD per 1M tokens) live in `PRICES` at the top of `usagereader.py`.
-Cache writes default to 1.25x input (5 min) / 2x input (1 h), cache reads to 0.1x
-input unless set per model; `speed: "fast"` calls are charged 2x. Override or add
-models with `--prices`:
+USD per 1M tokens, in `PRICES` at the top of `usagereader.py`. Cache writes default to
+1.25× input (5 min) / 2× (1 h), cache reads 0.1× input unless a model sets its own;
+fast mode is 2×. Override with `--prices`:
 
 ```json
 { "claude-opus-5-5": { "in": 4.0, "out": 20.0, "cr": 0.2 } }
 ```
 
-Costs are API-equivalent estimates: on a Pro/Max subscription this is what the
-same usage would cost at API rates, not what you were billed.
+Costs are API list-price equivalents. On a Pro/Max subscription that's what the usage
+*would* cost on the API, not what you're billed.
+
+## Privacy
+
+Everything stays on your machine. The server listens on `127.0.0.1` only, rejects
+requests addressed to other hostnames, and only accepts writes from its own page.
+Imports and settings live in `%APPDATA%\usagereader` (Windows) or `~/.usagereader`.

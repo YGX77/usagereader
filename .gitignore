@@ -1,2 +1,5 @@
 claude-usage.html
 __pycache__/
+build/
+dist/
+*.part

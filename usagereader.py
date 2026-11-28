@@ -1,31 +1,44 @@
 #!/usr/bin/env python3
-"""usagereader - read Claude Code usage logs and graph tokens vs USD.
+"""usagereader - Claude usage dashboard: tokens vs USD.
 
-Reads the JSONL transcripts Claude Code writes under ~/.claude/projects
-(and $CLAUDE_CONFIG_DIR/projects), totals tokens per message, prices them
-in USD with the model price table below, and prints terminal charts or
-writes an interactive HTML report.
+Reads every Claude Code chat log on this machine (~/.claude/projects and the
+Claude desktop app's data folders), plus any claude.ai data exports you
+import, prices each API call in USD and serves a dark-mode dashboard with
+filters, auto-refresh and graphs on http://127.0.0.1.
 
-No dependencies beyond the Python 3.8+ standard library.
+    usagereader              start the dashboard (default; what the .exe does)
+    usagereader daily        terminal report (also: monthly, model, chat, project)
+    usagereader html         write a standalone HTML report
+    usagereader json         dump the aggregated data
+
+Standard library only (Python 3.9+).
 """
 from __future__ import annotations
 
 import argparse
 import glob
+import io
 import json
 import os
 import sys
+import threading
 import webbrowser
+import zipfile
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+__version__ = "2.0.0"
+
+BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
 # ---------------------------------------------------------------------------
 # Pricing: USD per 1M tokens.
-#   in / out       base input and output
-#   cr             cache read  (defaults to 0.1 x input)
-#   cw5 / cw1h     cache write 5-minute / 1-hour (default 1.25x / 2x input)
-# Matched by longest prefix of the model id. Edit freely, or pass
-# --prices my_prices.json with the same shape to override.
+#   in / out     base input and output
+#   cr           cache read  (default 0.1 x input)
+#   cw5 / cw1h   cache write 5-minute / 1-hour (default 1.25x / 2x input)
+# Matched by longest prefix of the model id. Override with --prices file.json.
 # ---------------------------------------------------------------------------
 PRICES = {
     "claude-fable-5-2":   {"in": 8.00,  "out": 40.00, "cr": 0.20},
@@ -53,19 +66,19 @@ PRICES = {
     "claude-3-5-haiku":   {"in": 0.80,  "out": 4.00},
     "claude-3-haiku":     {"in": 0.25,  "out": 1.25},
 }
-FAST_MULTIPLIER = 2.0  # speed == "fast" (e.g. Opus 5.5 fast: $8/$40)
+FAST_MULTIPLIER = 2.0                      # usage.speed == "fast"
+DEFAULT_CHAT_MODEL = "claude-sonnet-5-5"   # used to price claude.ai imports
+CHARS_PER_TOKEN = 4.0                      # token estimate for claude.ai imports
 
-TOKEN_KINDS = ("input", "output", "cache_write", "cache_read")
 
-
-def price_for(model: str, table: dict) -> dict | None:
-    model = (model or "").lower()
-    for p in ("anthropic.", "us.anthropic.", "eu.anthropic."):
-        if model.startswith(p):
-            model = model[len(p):]
+def price_for(model: str, table: dict):
+    m = (model or "").lower()
+    for p in ("us.anthropic.", "eu.anthropic.", "apac.anthropic.", "global.anthropic.", "anthropic."):
+        if m.startswith(p):
+            m = m[len(p):]
     best = None
     for key in table:
-        if model.startswith(key) and (best is None or len(key) > len(best)):
+        if m.startswith(key) and (best is None or len(key) > len(best)):
             best = key
     if best is None:
         return None
@@ -77,118 +90,424 @@ def price_for(model: str, table: dict) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
-# Loading
+# Locations
 # ---------------------------------------------------------------------------
-def log_dirs(extra: list[str]) -> list[str]:
-    dirs = list(extra)
-    env = os.environ.get("CLAUDE_CONFIG_DIR")
-    if env:
-        dirs += [os.path.join(d, "projects") for d in env.split(",")]
+def data_dir() -> str:
+    appdata = os.environ.get("APPDATA")
+    d = os.path.join(appdata, "usagereader") if appdata else os.path.join(os.path.expanduser("~"), ".usagereader")
+    os.makedirs(os.path.join(d, "imports"), exist_ok=True)
+    return d
+
+
+def imports_dir() -> str:
+    return os.path.join(data_dir(), "imports")
+
+
+def code_roots(extra=()) -> list:
     home = os.path.expanduser("~")
-    dirs += [os.path.join(home, ".claude", "projects"),
-             os.path.join(home, ".config", "claude", "projects")]
-    seen, out = set(), []
-    for d in dirs:
+    cands = list(extra)
+    for d in filter(None, (os.environ.get("CLAUDE_CONFIG_DIR") or "").split(",")):
+        cands.append(os.path.join(d, "projects"))
+    cands += [os.path.join(home, ".claude", "projects"),
+              os.path.join(home, ".config", "claude", "projects")]
+    # Claude desktop app data folders (sessions it runs keep JSONL logs there too)
+    for base in (os.environ.get("APPDATA"), os.environ.get("LOCALAPPDATA"),
+                 os.path.join(home, "Library", "Application Support"),
+                 os.path.join(home, ".config")):
+        if base:
+            for name in ("Claude", "Claude Code"):
+                cands.append(os.path.join(base, name))
+    out, seen = [], set()
+    for d in cands:
         d = os.path.abspath(d)
-        if d not in seen and os.path.isdir(d):
+        if os.path.isdir(d) and d not in seen:
+            if any(d.startswith(s + os.sep) for s in seen):  # nested in a listed root
+                continue
             seen.add(d)
             out.append(d)
     return out
 
 
-def iter_records(dirs: list[str]):
-    for d in dirs:
-        for path in glob.glob(os.path.join(d, "**", "*.jsonl"), recursive=True):
-            project = os.path.relpath(path, d).split(os.sep)[0]
-            try:
-                with open(path, encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
-                        if '"usage"' not in line:
-                            continue
-                        try:
-                            rec = json.loads(line)
-                        except ValueError:
-                            continue
-                        yield project, rec
-            except OSError:
+# ---------------------------------------------------------------------------
+# Parsing (cached per file by mtime+size so refreshes are cheap)
+# ---------------------------------------------------------------------------
+_cache: dict = {}
+_lock = threading.Lock()
+
+
+def _cached(path, parser):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    hit = _cache.get(path)
+    if hit and hit[0] == sig:
+        return hit[1]
+    try:
+        res = parser(path)
+    except Exception as e:  # a bad file must never break the dashboard
+        print(f"warning: could not read {path}: {e}", file=sys.stderr)
+        res = {"entries": [], "meta": {}, "source": "?"}
+    _cache[path] = (sig, res)
+    return res
+
+
+def _text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
+                return b["text"]
+    return ""
+
+
+def parse_code_file(path):
+    """One Claude Code JSONL transcript -> usage entries + per-session metadata."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    entries, meta = [], {}
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if not ('"usage"' in line or '"user"' in line or "summary" in line or 'itle"' in line):
                 continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            sid = rec.get("sessionId") or stem
+            m = meta.setdefault(sid, {})
+            if rec.get("cwd") and "cwd" not in m:
+                m["cwd"] = rec["cwd"]
+            for k in ("customTitle", "aiTitle"):
+                if isinstance(rec.get(k), str) and rec[k].strip():
+                    m["title"] = rec[k].strip()
+            if rec.get("type") == "summary" and rec.get("summary"):
+                m.setdefault("summary", rec["summary"])
+            msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+            if (rec.get("type") == "user" and "prompt" not in m and not rec.get("isMeta")
+                    and not rec.get("isSidechain")):
+                t = _text_of(msg.get("content")).strip()
+                if t and not t.startswith("<") and not t.startswith("Caveat:"):
+                    m["prompt"] = " ".join(t.split())[:140]
+            usage = msg.get("usage")
+            model = msg.get("model") or ""
+            if not isinstance(usage, dict) or not model or model.startswith("<"):
+                continue
+            ts = rec.get("timestamp")
+            if not ts:
+                continue
+            cw = usage.get("cache_creation_input_tokens", 0) or 0
+            cc = usage.get("cache_creation") or {}
+            cw1h = min(cc.get("ephemeral_1h_input_tokens", 0) or 0, cw)
+            entries.append({
+                "key": (msg.get("id"), rec.get("requestId")),
+                "ts": ts, "model": model, "sid": sid,
+                "in": usage.get("input_tokens", 0) or 0,
+                "out": usage.get("output_tokens", 0) or 0,
+                "cr": usage.get("cache_read_input_tokens", 0) or 0,
+                "cw5": cw - cw1h, "cw1h": cw1h,
+                "fast": usage.get("speed") == "fast",
+            })
+            m["first"] = min(m.get("first", ts), ts)
+            m["last"] = max(m.get("last", ts), ts)
+    return {"entries": entries, "meta": meta, "source": "Claude Code"}
 
 
-def load_entries(dirs, table, since=None, until=None, tz_local=True):
-    entries, seen = [], set()
-    unknown_models = set()
-    for project, rec in iter_records(dirs):
-        msg = rec.get("message") or {}
-        usage = msg.get("usage")
-        if not isinstance(usage, dict):
+def _load_export_json(path):
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as z:
+            names = [n for n in z.namelist() if n.lower().endswith("conversations.json")]
+            if not names:
+                raise ValueError("zip has no conversations.json")
+            with z.open(names[0]) as fh:
+                return json.load(io.TextIOWrapper(fh, encoding="utf-8"))
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def parse_claude_ai_export(path):
+    """claude.ai data export (zip or conversations.json). The export has no token
+    counts, so tokens are estimated (~4 chars/token) and every reply is counted as
+    re-reading the whole conversation so far as input."""
+    data = _load_export_json(path)
+    if isinstance(data, dict):
+        data = data.get("conversations") or [data]
+    if not isinstance(data, list):
+        raise ValueError("unexpected format")
+    entries, meta = [], {}
+    for conv in data:
+        if not isinstance(conv, dict):
             continue
-        model = msg.get("model") or ""
-        if model.startswith("<") or model == "":  # "<synthetic>" etc.
-            continue
-        key = (msg.get("id"), rec.get("requestId"))
-        if key[0] and key in seen:  # streamed chunks repeat usage
-            continue
-        seen.add(key)
-
-        ts_raw = rec.get("timestamp")
-        try:
-            ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-        except Exception:
-            continue
-        if tz_local:
-            ts = ts.astimezone()
-        day = ts.strftime("%Y-%m-%d")
-        if since and day < since:
-            continue
-        if until and day > until:
-            continue
-
-        inp = usage.get("input_tokens", 0) or 0
-        out = usage.get("output_tokens", 0) or 0
-        cr = usage.get("cache_read_input_tokens", 0) or 0
-        cw = usage.get("cache_creation_input_tokens", 0) or 0
-        cc = usage.get("cache_creation") or {}
-        cw1h = cc.get("ephemeral_1h_input_tokens", 0) or 0
-        cw5 = cc.get("ephemeral_5m_input_tokens", cw - cw1h) or 0
-        if cw5 + cw1h != cw:
-            cw5 = max(cw - cw1h, 0)
-
-        p = price_for(model, table)
-        if p is None:
-            unknown_models.add(model)
-            cost = 0.0
-        else:
-            cost = (inp * p["in"] + out * p["out"] + cr * p["cr"]
-                    + cw5 * p["cw5"] + cw1h * p["cw1h"]) / 1e6
-            if usage.get("speed") == "fast":
-                cost *= FAST_MULTIPLIER
-
-        entries.append({
-            "ts": ts, "day": day, "month": day[:7], "model": model,
-            "project": project, "session": rec.get("sessionId", "?"),
-            "input": inp, "output": out, "cache_read": cr, "cache_write": cw,
-            "cost": cost, "cw1h": cw1h,
-        })
-    entries.sort(key=lambda e: e["ts"])
-    return entries, unknown_models
-
-
-def group(entries, field):
-    g = defaultdict(lambda: {k: 0 for k in TOKEN_KINDS} | {"cost": 0.0, "n": 0, "models": set()})
-    for e in entries:
-        row = g[e[field]]
-        for k in TOKEN_KINDS:
-            row[k] += e[k]
-        row["cost"] += e["cost"]
-        row["n"] += 1
-        row["models"].add(e["model"])
-    for row in g.values():
-        row["total"] = sum(row[k] for k in TOKEN_KINDS)
-    return dict(sorted(g.items()))
+        sid = "cai-" + str(conv.get("uuid") or id(conv))
+        msgs = sorted(conv.get("chat_messages") or [], key=lambda m: m.get("created_at") or "")
+        ctx = 0
+        m = meta.setdefault(sid, {"title": (conv.get("name") or "").strip() or "Untitled chat",
+                                  "cwd": "claude.ai"})
+        for i, msg in enumerate(msgs):
+            parts = [msg.get("text") or ""]
+            for b in msg.get("content") or []:
+                if isinstance(b, dict):
+                    if b.get("type") == "text" and b.get("text") and b["text"] not in parts:
+                        parts.append(b["text"])
+                    elif b.get("type") in ("tool_use", "tool_result"):
+                        parts.append(json.dumps(b.get("input") or b.get("content") or ""))
+            for a in msg.get("attachments") or []:
+                if isinstance(a, dict):
+                    parts.append(a.get("extracted_content") or "")
+            toks = int(round(len("".join(parts)) / CHARS_PER_TOKEN))
+            ts = msg.get("created_at") or conv.get("created_at")
+            if msg.get("sender") == "assistant" and ts:
+                entries.append({"key": ("cai", msg.get("uuid") or f"{sid}-{i}"), "ts": ts,
+                                "model": None, "sid": sid, "in": ctx, "out": toks,
+                                "cr": 0, "cw5": 0, "cw1h": 0, "fast": False})
+                m["first"] = min(m.get("first", ts), ts)
+                m["last"] = max(m.get("last", ts), ts)
+            ctx += toks
+    return {"entries": entries, "meta": meta, "source": "claude.ai"}
 
 
 # ---------------------------------------------------------------------------
-# Terminal output
+# Build the dataset the dashboard and reports use
+# ---------------------------------------------------------------------------
+def _local_day(ts: str, utc: bool) -> str:
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return ts[:10]
+    if dt.tzinfo is None or utc:
+        return dt.strftime("%Y-%m-%d")
+    return dt.astimezone().strftime("%Y-%m-%d")
+
+
+def build(extra_dirs=(), table=None, chat_model=None, utc=False) -> dict:
+    table = table or PRICES
+    chat_model = chat_model or DEFAULT_CHAT_MODEL
+    files, seen_paths = [], set()
+    roots = code_roots(extra_dirs)
+    for r in roots:
+        for p in glob.glob(os.path.join(r, "**", "*.jsonl"), recursive=True):
+            rp = os.path.realpath(p)
+            if rp not in seen_paths:
+                seen_paths.add(rp)
+                files.append((p, parse_code_file))
+    imp = imports_dir()
+    imported = sorted(f for f in os.listdir(imp) if f.lower().endswith((".zip", ".json")))
+    for f in imported:
+        files.append((os.path.join(imp, f), parse_claude_ai_export))
+
+    with _lock:
+        results = [r for r in (_cached(p, fn) for p, fn in files) if r]
+        live = {p for p, _ in files}
+        for p in list(_cache):
+            if p not in live:
+                del _cache[p]
+
+    sessions: dict = {}
+    seen, unknown = set(), set()
+    agg = defaultdict(lambda: [0] * 10)  # calls,in,out,cw,cr,c_in,c_out,c_cw,c_cr,savings
+    for res in results:
+        for sid, m in res["meta"].items():
+            s = sessions.setdefault(sid, {"source": res["source"]})
+            for k, v in m.items():
+                if k == "first":
+                    s[k] = min(s.get(k, v), v)
+                elif k == "last":
+                    s[k] = max(s.get(k, v), v)
+                elif k == "title" or k not in s:
+                    s[k] = v
+        for e in res["entries"]:
+            if e["key"][0]:
+                if e["key"] in seen:  # streamed chunks / resumed sessions repeat usage
+                    continue
+                seen.add(e["key"])
+            model = e["model"] or chat_model
+            p = price_for(model, table)
+            if p is None:
+                unknown.add(model)
+                p = {"in": 0, "out": 0, "cr": 0, "cw5": 0, "cw1h": 0}
+            mult = FAST_MULTIPLIER if e["fast"] else 1.0
+            r = agg[(_local_day(e["ts"], utc), model, e["sid"])]
+            r[0] += 1
+            r[1] += e["in"]
+            r[2] += e["out"]
+            r[3] += e["cw5"] + e["cw1h"]
+            r[4] += e["cr"]
+            r[5] += e["in"] * p["in"] * mult / 1e6
+            r[6] += e["out"] * p["out"] * mult / 1e6
+            r[7] += (e["cw5"] * p["cw5"] + e["cw1h"] * p["cw1h"]) * mult / 1e6
+            r[8] += e["cr"] * p["cr"] * mult / 1e6
+            r[9] += e["cr"] * (p["in"] - p["cr"]) * mult / 1e6
+
+    sids = sorted({k[2] for k in agg})
+    index = {s: i for i, s in enumerate(sids)}
+    sess_out = []
+    for sid in sids:
+        s = sessions.get(sid, {})
+        cwd = s.get("cwd") or ""
+        project = os.path.basename(cwd.rstrip("/\\")) or cwd or "unknown"
+        title = s.get("title") or s.get("summary") or s.get("prompt") or f"Chat {sid[:8]}"
+        sess_out.append({"id": sid, "title": title, "project": project,
+                         "source": s.get("source", "Claude Code"),
+                         "first": s.get("first", ""), "last": s.get("last", "")})
+    # row: day, model, chat#, calls, in, out, cache_w, cache_r, $in, $out, $cw, $cr, $saved
+    rows = [[day, model, index[sid], *(v if i < 5 else round(v, 6) for i, v in enumerate(vals))]
+            for (day, model, sid), vals in sorted(agg.items())]
+    return {
+        "version": __version__,
+        "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "roots": roots, "files": len(files), "imports": imported,
+        "imports_dir": imp, "chat_model": chat_model,
+        "price_models": list(table.keys()), "unknown_models": sorted(unknown),
+        "sessions": sess_out, "rows": rows,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Local web server
+# ---------------------------------------------------------------------------
+def read_resource(*parts) -> bytes:
+    with open(os.path.join(BASE, *parts), "rb") as fh:
+        return fh.read()
+
+
+class App:
+    def __init__(self, extra_dirs, table, utc):
+        self.extra_dirs, self.table, self.utc = extra_dirs, table, utc
+        self.settings_path = os.path.join(data_dir(), "settings.json")
+        try:
+            with open(self.settings_path) as fh:
+                self.settings = json.load(fh)
+        except (OSError, ValueError):
+            self.settings = {}
+
+    def save_settings(self):
+        try:
+            with open(self.settings_path, "w") as fh:
+                json.dump(self.settings, fh)
+        except OSError:
+            pass
+
+    def data(self):
+        return build(self.extra_dirs, self.table, self.settings.get("chat_model"), self.utc)
+
+
+def make_handler(app: App, port: int):
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    class H(BaseHTTPRequestHandler):
+        server_version = "usagereader/" + __version__
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body: bytes, ctype="application/json"):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, obj, code=200):
+            self._send(code, json.dumps(obj, default=str).encode())
+
+        def _host_ok(self):
+            # only answer requests addressed to localhost (blocks DNS rebinding)
+            if self.headers.get("Host") not in allowed_hosts:
+                self._send(403, b"forbidden", "text/plain")
+                return False
+            return True
+
+        def do_GET(self):
+            if not self._host_ok():
+                return
+            u = urlparse(self.path)
+            if u.path in ("/", "/index.html"):
+                self._send(200, read_resource("dashboard.html"), "text/html; charset=utf-8")
+            elif u.path == "/vendor/chart.umd.min.js":
+                self._send(200, read_resource("vendor", "chart.umd.min.js"), "text/javascript")
+            elif u.path == "/api/data":
+                self._json(app.data())
+            else:
+                self._send(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            # the custom header forces a CORS preflight we never approve,
+            # so other websites can't post to this server
+            if not self._host_ok():
+                return
+            if self.headers.get("X-Usagereader") != "1":
+                return self._send(403, b"forbidden", "text/plain")
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(n) if n else b""
+            if u.path == "/api/import":
+                name = os.path.basename(q.get("name", ["export.zip"])[0]) or "export.zip"
+                if not name.lower().endswith((".zip", ".json")):
+                    return self._json({"error": "Pick the .zip (or conversations.json) from your claude.ai export."}, 400)
+                final = os.path.join(imports_dir(), name)
+                tmp = final + ".part"
+                with open(tmp, "wb") as fh:
+                    fh.write(body)
+                try:
+                    res = parse_claude_ai_export(tmp)
+                except Exception as e:
+                    os.remove(tmp)
+                    return self._json({"error": f"That file isn't a claude.ai export ({e})."}, 400)
+                os.replace(tmp, final)
+                self._json({"ok": True, "chats": len(res["meta"]), "replies": len(res["entries"])})
+            elif u.path == "/api/import/delete":
+                name = os.path.basename(q.get("name", [""])[0])
+                p = os.path.join(imports_dir(), name)
+                if name and os.path.isfile(p):
+                    os.remove(p)
+                self._json({"ok": True})
+            elif u.path == "/api/settings":
+                try:
+                    s = json.loads(body or b"{}")
+                except ValueError:
+                    s = {}
+                if isinstance(s, dict) and isinstance(s.get("chat_model"), str):
+                    app.settings["chat_model"] = s["chat_model"]
+                    app.save_settings()
+                self._json({"ok": True})
+            else:
+                self._send(404, b"not found", "text/plain")
+
+    return H
+
+
+def serve(app: App, port: int, open_browser: bool):
+    srv = None
+    for p in range(port, port + 20):
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", p), make_handler(app, p))
+            port = p
+            break
+        except OSError:
+            continue
+    if srv is None:
+        sys.exit(f"No free port between {port} and {port + 19}.")
+    url = f"http://127.0.0.1:{port}/"
+    print(f"Claude usage dashboard v{__version__} running at {url}")
+    print("Keep this window open while you use it. Close it (or press Ctrl+C) to stop.")
+    if open_browser:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Terminal reports
 # ---------------------------------------------------------------------------
 USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
@@ -208,262 +527,118 @@ def bar(value, maxv, width):
     if maxv <= 0:
         return ""
     full = value / maxv * width
-    blocks = "▏▎▍▌▋▊▉█"
     n = int(full)
-    frac = full - n
     s = "█" * n
+    frac = full - n
     if frac > 0.06 and n < width:
-        s += blocks[min(int(frac * 8), 7)]
+        s += "▏▎▍▌▋▊▉█"[min(int(frac * 8), 7)]
     return s
 
 
-def print_table(title, groups, label, width=30):
-    if not groups:
+def terminal_report(d, view, width, since=None, until=None):
+    sess = d["sessions"]
+    keyf = {
+        "daily": lambda r: r[0], "monthly": lambda r: r[0][:7], "model": lambda r: r[1],
+        "chat": lambda r: sess[r[2]]["title"], "project": lambda r: sess[r[2]]["project"],
+    }[view]
+    g = defaultdict(lambda: [0] * 6)  # in,out,cw,cr,total,cost
+    for r in d["rows"]:
+        if (since and r[0] < since) or (until and r[0] > until):
+            continue
+        x = g[keyf(r)]
+        x[0] += r[4]; x[1] += r[5]; x[2] += r[6]; x[3] += r[7]
+        x[4] += r[4] + r[5] + r[6] + r[7]
+        x[5] += r[8] + r[9] + r[10] + r[11]
+    if not g:
         print("No usage found.")
         return
-    maxc = max(r["cost"] for r in groups.values()) or 1
-    maxt = max(r["total"] for r in groups.values()) or 1
-    lw = max(len(label), *(len(str(k)) for k in groups)) if len(groups) else len(label)
-    lw = min(lw, 40)
+    items = sorted(g.items()) if view in ("daily", "monthly") else sorted(g.items(), key=lambda kv: -kv[1][5])
+    label = {"daily": "Date", "monthly": "Month", "model": "Model", "chat": "Chat", "project": "Project"}[view]
+    lw = min(max(len(label), *(len(str(k)) for k, _ in items)), 40)
     print()
-    print(c(f" {title} ", "1;7"))
-    hdr = (f"{label:<{lw}}  {'Input':>8} {'Output':>8} {'CacheW':>8} {'CacheR':>8} "
-           f"{'Total':>9} {'USD':>9}  {'$/1M':>6}")
-    print(c(hdr, "1"))
-    for k, r in groups.items():
-        per_m = r["cost"] / r["total"] * 1e6 if r["total"] else 0
-        name = str(k)[:lw]
-        print(f"{name:<{lw}}  {fmt_tok(r['input']):>8} {fmt_tok(r['output']):>8} "
-              f"{fmt_tok(r['cache_write']):>8} {fmt_tok(r['cache_read']):>8} "
-              f"{fmt_tok(r['total']):>9} {c(('$' + format(r['cost'], ',.2f')).rjust(9), '32')}  "
-              f"{per_m:>6.2f}")
-    tot = {k: sum(r[k] for r in groups.values()) for k in (*TOKEN_KINDS, "total", "cost")}
-    per_m = tot["cost"] / tot["total"] * 1e6 if tot["total"] else 0
-    print(c(f"{'TOTAL':<{lw}}  {fmt_tok(tot['input']):>8} {fmt_tok(tot['output']):>8} "
-            f"{fmt_tok(tot['cache_write']):>8} {fmt_tok(tot['cache_read']):>8} "
-            f"{fmt_tok(tot['total']):>9} {'$' + format(tot['cost'], ',.2f'):>9}  {per_m:>6.2f}", "1"))
-
-    # Graph: USD vs tokens, side by side
+    print(c(f" Claude usage by {view} ", "1;7"))
+    print(c(f"{label:<{lw}}  {'Input':>8} {'Output':>8} {'CacheW':>8} {'CacheR':>8} {'Total':>9} {'USD':>10}  {'$/1M':>6}", "1"))
+    tot = [0] * 6
+    for k, x in items:
+        tot = [a + b for a, b in zip(tot, x)]
+        pm = x[5] / x[4] * 1e6 if x[4] else 0
+        print(f"{str(k)[:lw]:<{lw}}  {fmt_tok(x[0]):>8} {fmt_tok(x[1]):>8} {fmt_tok(x[2]):>8} "
+              f"{fmt_tok(x[3]):>8} {fmt_tok(x[4]):>9} {c(('$' + format(x[5], ',.2f')).rjust(10), '32')}  {pm:>6.2f}")
+    pm = tot[5] / tot[4] * 1e6 if tot[4] else 0
+    print(c(f"{'TOTAL':<{lw}}  {fmt_tok(tot[0]):>8} {fmt_tok(tot[1]):>8} {fmt_tok(tot[2]):>8} "
+            f"{fmt_tok(tot[3]):>8} {fmt_tok(tot[4]):>9} {('$' + format(tot[5], ',.2f')):>10}  {pm:>6.2f}", "1"))
+    maxc = max(x[5] for _, x in items) or 1
+    maxt = max(x[4] for _, x in items) or 1
     print()
-    print(c(f"{'':<{lw}}  {'USD':<{width + 11}}  Tokens", "1"))
-    for k, r in groups.items():
-        name = str(k)[:lw]
-        cb = bar(r["cost"], maxc, width)
-        tb = bar(r["total"], maxt, width)
-        print(f"{name:<{lw}}  {c(cb.ljust(width), '32')} {('$' + format(r['cost'], ',.2f')):>10}  "
-              f"{c(tb.ljust(width), '36')} {fmt_tok(r['total']):>8}")
+    print(c(f"{'':<{lw}}  {'USD':<{width + 12}}Tokens", "1"))
+    for k, x in items:
+        print(f"{str(k)[:lw]:<{lw}}  {c(bar(x[5], maxc, width).ljust(width), '32')} {('$' + format(x[5], ',.2f')):>10}  "
+              f"{c(bar(x[4], maxt, width).ljust(width), '36')} {fmt_tok(x[4]):>8}")
 
 
-# ---------------------------------------------------------------------------
-# HTML report (Chart.js)
-# ---------------------------------------------------------------------------
-HTML = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Claude Usage Report</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<style>
-:root{--bg:#f7f7f5;--card:#fff;--fg:#1d1d1b;--muted:#6b6b66;--line:#e4e4df;
---usd:#2f7d4f;--tok:#3a6ea5;--in:#3a6ea5;--out:#c06a2b;--cw:#8a5bb0;--cr:#9aa5ae}
-@media (prefers-color-scheme:dark){:root{--bg:#161615;--card:#1f1f1d;--fg:#ececea;
---muted:#9b9b95;--line:#33332f;--usd:#5fbf85;--tok:#6fa3dc;--in:#6fa3dc;--out:#e39456;
---cw:#b38ad6;--cr:#7d8790}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
-font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}
-main{max-width:1150px;margin:0 auto;padding:24px 16px}
-h1{font-size:22px;margin:0 0 4px}.sub{color:var(--muted);margin-bottom:20px}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:16px}
-.kpi,.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
-.kpi .l{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
-.kpi .v{font-size:24px;font-weight:600;font-variant-numeric:tabular-nums}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-@media(max-width:800px){.grid{grid-template-columns:1fr}}
-.card h2{font-size:15px;margin:0 0 10px}.full{grid-column:1/-1}
-.chart{position:relative;height:300px}
-.tabs{display:flex;gap:6px;margin-bottom:10px}
-.tabs button{background:transparent;border:1px solid var(--line);color:var(--fg);
-border-radius:6px;padding:4px 10px;cursor:pointer}
-.tabs button.on{background:var(--fg);color:var(--bg)}
-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
-th:first-child,td:first-child{text-align:left}th{color:var(--muted);font-weight:500}
-.scroll{overflow-x:auto}
-</style></head><body><main>
-<h1>Claude usage: tokens vs USD</h1>
-<div class="sub" id="sub"></div>
-<div class="kpis" id="kpis"></div>
-<div class="grid">
- <div class="card full"><h2>Cost (USD) vs tokens over time</h2>
-  <div class="tabs" id="tabs"><button data-g="daily" class="on">Daily</button>
-  <button data-g="monthly">Monthly</button><button data-g="cumulative">Cumulative</button></div>
-  <div class="chart"><canvas id="timeline"></canvas></div></div>
- <div class="card"><h2>Tokens by type per day</h2><div class="chart"><canvas id="stack"></canvas></div></div>
- <div class="card"><h2>Cost by token type</h2><div class="chart"><canvas id="costtype"></canvas></div></div>
- <div class="card"><h2>Cost vs tokens by model</h2><div class="chart"><canvas id="models"></canvas></div></div>
- <div class="card"><h2>Tokens vs USD per session</h2><div class="chart"><canvas id="scatter"></canvas></div></div>
- <div class="card full"><h2>By model</h2><div class="scroll"><table id="mtable"></table></div></div>
- <div class="card full"><h2>By day</h2><div class="scroll"><table id="dtable"></table></div></div>
-</div></main>
-<script>
-const D = __DATA__;
-const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-const usd = v => '$' + v.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
-const tok = v => v>=1e9?(v/1e9).toFixed(2)+'B':v>=1e6?(v/1e6).toFixed(2)+'M':v>=1e3?(v/1e3).toFixed(1)+'K':String(v);
-Chart.defaults.color = css('--muted'); Chart.defaults.borderColor = css('--line');
-Chart.defaults.font.family = 'system-ui,sans-serif';
-const T = D.totals;
-document.getElementById('sub').textContent =
-  `${D.range[0]} → ${D.range[1]} · ${D.count.toLocaleString()} API calls · generated ${D.generated}`;
-document.getElementById('kpis').innerHTML = [
- ['Total cost', usd(T.cost)], ['Total tokens', tok(T.total)],
- ['Avg $ / 1M tokens', usd(T.total? T.cost/T.total*1e6:0)],
- ['Output tokens', tok(T.output)], ['Cache read', tok(T.cache_read)],
- ['Cache savings', usd(D.cache_savings)]
-].map(([l,v])=>`<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div></div>`).join('');
-
-function series(kind){
-  const src = kind==='monthly'? D.monthly : D.daily;
-  const labels = Object.keys(src); let c=0,t=0;
-  const cost = labels.map(k=> kind==='cumulative'? (c+=src[k].cost) : src[k].cost);
-  const tks  = labels.map(k=> kind==='cumulative'? (t+=src[k].total) : src[k].total);
-  return {labels,cost,tks};
-}
-const s0 = series('daily');
-const tl = new Chart(document.getElementById('timeline'),{
- data:{labels:s0.labels,datasets:[
-  {type:'bar',label:'USD',data:s0.cost,backgroundColor:css('--usd'),yAxisID:'y',borderRadius:3},
-  {type:'line',label:'Tokens',data:s0.tks,borderColor:css('--tok'),backgroundColor:css('--tok'),
-   yAxisID:'y1',tension:.25,pointRadius:4}]},
- options:{maintainAspectRatio:false,interaction:{mode:'index',intersect:false},
-  scales:{y:{position:'left',title:{display:true,text:'USD'},ticks:{callback:usd}},
-          y1:{position:'right',title:{display:true,text:'Tokens'},beginAtZero:true,grid:{drawOnChartArea:false},ticks:{callback:tok}}},
-  plugins:{tooltip:{callbacks:{label:c=>c.dataset.label+': '+(c.dataset.yAxisID==='y'?usd(c.raw):tok(c.raw))}}}}});
-document.getElementById('tabs').onclick = e=>{
-  const g=e.target.dataset.g; if(!g) return;
-  document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b===e.target));
-  const s=series(g); tl.data.labels=s.labels; tl.data.datasets[0].data=s.cost; tl.data.datasets[1].data=s.tks;
-  tl.data.datasets[0].type = g==='cumulative'?'line':'bar'; tl.update();
-};
-const kinds=[['input','Input','--in'],['output','Output','--out'],['cache_write','Cache write','--cw'],['cache_read','Cache read','--cr']];
-const days=Object.keys(D.daily);
-new Chart(document.getElementById('stack'),{type:'bar',
- data:{labels:days,datasets:kinds.map(([k,l,col])=>({label:l,data:days.map(d=>D.daily[d][k]),backgroundColor:css(col)}))},
- options:{maintainAspectRatio:false,scales:{x:{stacked:true},y:{stacked:true,ticks:{callback:tok}}},
-  plugins:{tooltip:{callbacks:{label:c=>c.dataset.label+': '+tok(c.raw)}}}}});
-new Chart(document.getElementById('costtype'),{type:'doughnut',
- data:{labels:kinds.map(k=>k[1]),datasets:[{data:kinds.map(([k])=>D.cost_by_kind[k]),
-  backgroundColor:kinds.map(k=>css(k[2])),borderColor:css('--card')}]},
- options:{maintainAspectRatio:false,plugins:{tooltip:{callbacks:{label:c=>c.label+': '+usd(c.raw)}}}}});
-const models=Object.keys(D.models);
-new Chart(document.getElementById('models'),{type:'bar',
- data:{labels:models,datasets:[
-  {label:'USD',data:models.map(m=>D.models[m].cost),backgroundColor:css('--usd'),xAxisID:'x'},
-  {label:'Tokens',data:models.map(m=>D.models[m].total),backgroundColor:css('--tok'),xAxisID:'x1'}]},
- options:{indexAxis:'y',maintainAspectRatio:false,
-  scales:{x:{position:'bottom',ticks:{callback:usd}},x1:{position:'top',grid:{drawOnChartArea:false},ticks:{callback:tok}}},
-  plugins:{tooltip:{callbacks:{label:c=>c.dataset.label+': '+(c.dataset.xAxisID==='x'?usd(c.raw):tok(c.raw))}}}}});
-new Chart(document.getElementById('scatter'),{type:'scatter',
- data:{datasets:[{label:'Session',data:D.sessions.map(s=>({x:s.total,y:s.cost,name:s.name})),
-  backgroundColor:css('--usd'),pointRadius:5}]},
- options:{maintainAspectRatio:false,scales:{x:{beginAtZero:true,title:{display:true,text:'Tokens'},ticks:{callback:tok}},
-  y:{beginAtZero:true,title:{display:true,text:'USD'},ticks:{callback:usd}}},
-  plugins:{legend:{display:false},tooltip:{callbacks:{label:c=>`${c.raw.name}: ${tok(c.raw.x)} · ${usd(c.raw.y)}`}}}}});
-function table(id,rows,label){
-  const h=`<tr><th>${label}</th><th>Calls</th><th>Input</th><th>Output</th><th>Cache W</th><th>Cache R</th><th>Total</th><th>USD</th><th>$/1M</th></tr>`;
-  document.getElementById(id).innerHTML=h+Object.entries(rows).map(([k,r])=>
-   `<tr><td>${k}</td><td>${r.n}</td><td>${tok(r.input)}</td><td>${tok(r.output)}</td><td>${tok(r.cache_write)}</td>
-   <td>${tok(r.cache_read)}</td><td>${tok(r.total)}</td><td>${usd(r.cost)}</td><td>${(r.total?r.cost/r.total*1e6:0).toFixed(2)}</td></tr>`).join('');
-}
-table('mtable',D.models,'Model'); table('dtable',Object.fromEntries(Object.entries(D.daily).reverse()),'Day');
-</script></body></html>
-"""
-
-
-def jsonable(groups):
-    return {k: {kk: (sorted(v) if isinstance(v, set) else v) for kk, v in r.items()}
-            for k, r in groups.items()}
-
-
-def build_payload(entries, table):
-    daily, monthly = group(entries, "day"), group(entries, "month")
-    models = dict(sorted(group(entries, "model").items(), key=lambda kv: -kv[1]["cost"]))
-    sessions = group(entries, "session")
-    sess_proj = {e["session"]: e["project"] for e in entries}
-    cost_by_kind = {k: 0.0 for k in TOKEN_KINDS}
-    savings = 0.0
-    for e in entries:
-        p = price_for(e["model"], table)
-        if not p:
-            continue
-        cost_by_kind["input"] += e["input"] * p["in"] / 1e6
-        cost_by_kind["output"] += e["output"] * p["out"] / 1e6
-        cost_by_kind["cache_read"] += e["cache_read"] * p["cr"] / 1e6
-        cost_by_kind["cache_write"] += ((e["cache_write"] - e["cw1h"]) * p["cw5"]
-                                        + e["cw1h"] * p["cw1h"]) / 1e6
-        savings += e["cache_read"] * (p["in"] - p["cr"]) / 1e6
-    totals = {k: sum(e[k] for e in entries) for k in (*TOKEN_KINDS, "cost")}
-    totals["total"] = sum(totals[k] for k in TOKEN_KINDS)
-    return {
-        "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "range": [entries[0]["day"], entries[-1]["day"]] if entries else ["-", "-"],
-        "count": len(entries), "totals": totals, "cache_savings": savings,
-        "cost_by_kind": cost_by_kind,
-        "daily": jsonable(daily), "monthly": jsonable(monthly), "models": jsonable(models),
-        "sessions": [{"name": f"{sess_proj.get(s, '')} · {s[:8]}", "total": r["total"],
-                      "cost": r["cost"]} for s, r in sessions.items()],
-    }
+def write_static_html(d, out):
+    html = read_resource("dashboard.html").decode()
+    chart = read_resource("vendor", "chart.umd.min.js").decode()
+    html = html.replace('<script src="vendor/chart.umd.min.js"></script>',
+                        "<script>" + chart.replace("</script", "<\\/script") + "</script>")
+    payload = json.dumps(d, default=str).replace("</", "<\\/")
+    html = html.replace("/*__STATIC_DATA__*/", f"window.__STATIC__ = {payload};")
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(html)
 
 
 # ---------------------------------------------------------------------------
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Read Claude Code usage and compare tokens vs USD.")
-    ap.add_argument("view", nargs="?", default="daily",
-                    choices=["daily", "monthly", "model", "session", "project", "html", "json"],
-                    help="report to show (default: daily)")
-    ap.add_argument("-s", "--since", help="start date YYYY-MM-DD or YYYYMMDD")
-    ap.add_argument("-u", "--until", help="end date YYYY-MM-DD or YYYYMMDD")
-    ap.add_argument("-d", "--dir", action="append", default=[], help="extra projects dir to scan")
-    ap.add_argument("-o", "--out", default="claude-usage.html", help="HTML output path")
-    ap.add_argument("--open", action="store_true", help="open the HTML report in a browser")
+    ap = argparse.ArgumentParser(prog="usagereader",
+                                 description="Claude usage dashboard: tokens vs USD.")
+    ap.add_argument("view", nargs="?", default="serve",
+                    choices=["serve", "daily", "monthly", "model", "chat", "project", "html", "json"],
+                    help="serve = dashboard (default); others print reports")
+    ap.add_argument("-s", "--since", help="start date YYYY-MM-DD (terminal reports)")
+    ap.add_argument("-u", "--until", help="end date YYYY-MM-DD (terminal reports)")
+    ap.add_argument("-d", "--dir", action="append", default=[], help="extra folder of Claude Code logs")
+    ap.add_argument("-p", "--port", type=int, default=8765, help="dashboard port (default 8765)")
+    ap.add_argument("--no-browser", action="store_true", help="don't open the browser")
+    ap.add_argument("-o", "--out", default="claude-usage.html", help="output path for 'html'")
+    ap.add_argument("--import", dest="imp", metavar="FILE", help="import a claude.ai export (.zip/.json)")
+    ap.add_argument("--chat-model", help=f"model used to price claude.ai chats (default {DEFAULT_CHAT_MODEL})")
     ap.add_argument("--prices", help="JSON file overriding/adding model prices")
     ap.add_argument("--utc", action="store_true", help="group days in UTC instead of local time")
     ap.add_argument("-w", "--width", type=int, default=28, help="bar width in terminal charts")
+    ap.add_argument("--version", action="version", version=f"usagereader {__version__}")
     a = ap.parse_args(argv)
 
-    norm = lambda d: d and (f"{d[:4]}-{d[4:6]}-{d[6:]}" if len(d) == 8 and d.isdigit() else d)
+    norm = lambda s: s and (f"{s[:4]}-{s[4:6]}-{s[6:]}" if len(s) == 8 and s.isdigit() else s)
     table = dict(PRICES)
     if a.prices:
         with open(a.prices) as fh:
             table.update(json.load(fh))
+    if a.imp:
+        res = parse_claude_ai_export(a.imp)  # validate first
+        dest = os.path.join(imports_dir(), os.path.basename(a.imp))
+        with open(a.imp, "rb") as src, open(dest, "wb") as dst:
+            dst.write(src.read())
+        print(f"Imported {len(res['meta'])} claude.ai chats -> {dest}")
 
-    dirs = log_dirs(a.dir)
-    if not dirs:
-        sys.exit("No Claude Code log directory found (~/.claude/projects). Use --dir.")
-    entries, unknown = load_entries(dirs, table, norm(a.since), norm(a.until), not a.utc)
-    if unknown:
-        print(c(f"warning: no price for {', '.join(sorted(unknown))} (counted as $0; use --prices)", "33"),
+    app = App(a.dir, table, a.utc)
+    if a.chat_model:
+        app.settings["chat_model"] = a.chat_model
+
+    if a.view == "serve":
+        serve(app, a.port, not a.no_browser)
+        return
+    d = app.data()
+    if d["unknown_models"]:
+        print(c(f"warning: no price for {', '.join(d['unknown_models'])} (counted as $0; use --prices)", "33"),
               file=sys.stderr)
-
     if a.view == "json":
-        json.dump(build_payload(entries, table), sys.stdout, indent=2, default=str)
+        json.dump(d, sys.stdout, indent=1, default=str)
         print()
     elif a.view == "html":
-        payload = build_payload(entries, table)
-        with open(a.out, "w", encoding="utf-8") as fh:
-            fh.write(HTML.replace("__DATA__", json.dumps(payload, default=str)))
-        print(f"Wrote {os.path.abspath(a.out)}  ({len(entries)} calls, ${payload['totals']['cost']:,.2f})")
-        if a.open:
-            webbrowser.open("file://" + os.path.abspath(a.out))
+        write_static_html(d, a.out)
+        print(f"Wrote {os.path.abspath(a.out)}")
     else:
-        field, label = {"daily": ("day", "Date"), "monthly": ("month", "Month"),
-                        "model": ("model", "Model"), "session": ("session", "Session"),
-                        "project": ("project", "Project")}[a.view]
-        groups = group(entries, field)
-        if a.view in ("model", "session", "project"):
-            groups = dict(sorted(groups.items(), key=lambda kv: -kv[1]["cost"]))
-        if a.view == "session":
-            groups = {k[:8]: v for k, v in groups.items()}
-        print_table(f"Claude usage by {a.view}", groups, label, a.width)
+        terminal_report(d, a.view, a.width, norm(a.since), norm(a.until))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Claude Usage</title>
+<meta name="color-scheme" content="dark">
+<script src="vendor/chart.umd.min.js"></script>
+<style>
+:root{
+  --bg:#0b0d11; --panel:#12151c; --panel2:#181c25; --line:#232836; --line2:#2e3445;
+  --fg:#e7e9ef; --muted:#8a91a5; --dim:#5d6477; --accent:#8ea2ff;
+  --usd:#34d399; --tok:#60a5fa; --in:#60a5fa; --out:#f59e0b; --cw:#a78bfa; --cr:#64748b;
+  --warn:#fbbf24; --bad:#f87171;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--fg)}
+body{font:14px/1.45 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+button,input,select{font:inherit;color:inherit}
+main{max-width:1280px;margin:0 auto;padding:20px 16px 48px}
+
+/* header */
+.top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.brand{display:flex;align-items:center;gap:10px;margin-right:auto}
+.logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#d97757,#8ea2ff);display:grid;place-items:center;font-weight:700;color:#0b0d11}
+h1{font-size:18px;margin:0;font-weight:650}
+.stamp{color:var(--muted);font-size:12px}
+.btn{background:var(--panel2);border:1px solid var(--line2);border-radius:8px;padding:7px 12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.btn:hover{border-color:var(--accent)}
+.btn.primary{background:var(--accent);color:#0b0d11;border-color:var(--accent);font-weight:600}
+.btn svg{width:15px;height:15px}
+.spin svg{animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+select.btn{padding-right:8px}
+
+/* filters */
+.filters{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:14px;position:sticky;top:8px;z-index:20;box-shadow:0 6px 24px rgba(0,0,0,.35)}
+.fgroup{display:flex;align-items:center;gap:6px}
+.flabel{color:var(--muted);font-size:12px}
+input[type=date],input[type=search]{background:var(--panel2);border:1px solid var(--line2);border-radius:8px;padding:6px 8px;color-scheme:dark}
+input[type=search]{min-width:200px}
+.seg{display:inline-flex;border:1px solid var(--line2);border-radius:8px;overflow:hidden}
+.seg button{background:var(--panel2);border:0;padding:6px 10px;cursor:pointer;color:var(--muted)}
+.seg button+button{border-left:1px solid var(--line2)}
+.seg button.on{background:var(--accent);color:#0b0d11;font-weight:600}
+.ms{position:relative}
+.ms>summary{list-style:none}
+.ms>summary::-webkit-details-marker{display:none}
+.ms .panel{position:absolute;top:calc(100% + 6px);left:0;min-width:240px;max-height:320px;overflow:auto;background:var(--panel2);border:1px solid var(--line2);border-radius:10px;padding:8px;z-index:30;box-shadow:0 10px 30px rgba(0,0,0,.5)}
+.ms .panel label{display:flex;gap:8px;align-items:center;padding:5px 6px;border-radius:6px;cursor:pointer;white-space:nowrap}
+.ms .panel label:hover{background:var(--line)}
+.ms .acts{display:flex;gap:6px;padding:2px 2px 8px;border-bottom:1px solid var(--line);margin-bottom:6px}
+.ms .acts button{background:none;border:0;color:var(--accent);cursor:pointer;padding:2px 4px}
+input[type=checkbox]{accent-color:var(--accent)}
+.chip{background:rgba(142,162,255,.15);border:1px solid rgba(142,162,255,.45);color:var(--fg);border-radius:999px;padding:4px 6px 4px 10px;display:inline-flex;gap:6px;align-items:center;max-width:360px}
+.chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip button{background:none;border:0;color:var(--muted);cursor:pointer;font-size:16px;line-height:1}
+.toggle{display:flex;gap:6px;align-items:center;color:var(--muted);font-size:13px;cursor:pointer}
+
+/* kpis */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.kpi .l{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
+.kpi .v{font-size:24px;font-weight:650;font-variant-numeric:tabular-nums;margin-top:2px}
+.kpi .s{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums}
+.kpi.usd .v{color:var(--usd)} .kpi.tok .v{color:var(--tok)}
+
+/* cards */
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+@media(max-width:860px){.grid{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-width:0}
+.card.full{grid-column:1/-1}
+.card h2{font-size:14px;margin:0;font-weight:600}
+.chead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.chead .grow{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.chart{position:relative;height:300px}
+.chart.tall{height:340px}
+.empty{display:none;position:absolute;inset:0;place-items:center;color:var(--dim)}
+.noData .empty{display:grid}
+
+/* tables */
+.scroll{overflow:auto;max-height:520px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th{color:var(--muted);font-weight:500;position:sticky;top:0;background:var(--panel);cursor:pointer;user-select:none}
+th:hover{color:var(--fg)}
+th.sorted::after{content:" ▾"} th.sorted.asc::after{content:" ▴"}
+td.l,th.l{text-align:left}
+td.title{max-width:420px;overflow:hidden;text-overflow:ellipsis}
+tbody tr{cursor:pointer}
+tbody tr:hover td{background:var(--panel2)}
+tbody tr.sel td{background:rgba(142,162,255,.12)}
+.tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--line2);color:var(--muted)}
+.tag.est{border-color:rgba(251,191,36,.5);color:var(--warn)}
+.usdc{color:var(--usd)}
+
+/* modal */
+dialog{background:var(--panel);color:var(--fg);border:1px solid var(--line2);border-radius:14px;padding:20px;max-width:560px;width:calc(100% - 32px)}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog h3{margin:0 0 8px}
+dialog p,dialog li{color:var(--muted)}
+dialog .row{display:flex;gap:8px;align-items:center;margin:10px 0;flex-wrap:wrap}
+.filelist{list-style:none;padding:0;margin:8px 0}
+.filelist li{display:flex;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;color:var(--fg)}
+.msg{min-height:20px;font-size:13px}
+.msg.err{color:var(--bad)} .msg.ok{color:var(--usd)}
+footer{color:var(--dim);font-size:12px;margin-top:16px;line-height:1.6}
+footer code{color:var(--muted)}
+.toast{position:fixed;bottom:16px;right:16px;background:var(--panel2);border:1px solid var(--line2);padding:10px 14px;border-radius:10px;opacity:0;transform:translateY(8px);transition:.2s;pointer-events:none}
+.toast.show{opacity:1;transform:none}
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <div class="brand">
+      <div class="logo">$</div>
+      <div><h1>Claude Usage</h1><div class="stamp" id="stamp">Loading…</div></div>
+    </div>
+    <span class="live-only toggle" title="Re-read logs automatically">Auto
+      <select class="btn" id="auto">
+        <option value="0">Off</option><option value="15">15s</option><option value="30">30s</option>
+        <option value="60">1 min</option><option value="300">5 min</option>
+      </select>
+    </span>
+    <button class="btn live-only" id="importBtn" title="Add chats from a claude.ai data export">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v3h16v-3"/></svg>Import claude.ai</button>
+    <button class="btn primary live-only" id="refresh" title="Re-read all logs (R)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>Refresh</button>
+  </div>
+
+  <div class="filters">
+    <div class="fgroup">
+      <div class="seg" id="quick">
+        <button data-r="1">Today</button><button data-r="7">7D</button><button data-r="30">30D</button>
+        <button data-r="90">90D</button><button data-r="all" class="on">All</button>
+      </div>
+    </div>
+    <div class="fgroup"><input type="date" id="from" aria-label="From"><span class="flabel">→</span><input type="date" id="to" aria-label="To"></div>
+    <details class="ms" id="ms-source"><summary class="btn"></summary><div class="panel"></div></details>
+    <details class="ms" id="ms-model"><summary class="btn"></summary><div class="panel"></div></details>
+    <details class="ms" id="ms-project"><summary class="btn"></summary><div class="panel"></div></details>
+    <input type="search" id="q" placeholder="Search chats…">
+    <span id="chatChip"></span>
+    <label class="toggle"><input type="checkbox" id="cacheReads" checked>Count cache reads as tokens</label>
+    <button class="btn" id="reset" style="margin-left:auto">Reset</button>
+  </div>
+
+  <div class="kpis" id="kpis"></div>
+
+  <div class="grid">
+    <div class="card full">
+      <div class="chead"><h2>Cost (USD) vs tokens</h2>
+        <div class="grow">
+          <div class="seg" id="gran"><button data-g="day" class="on">Daily</button><button data-g="week">Weekly</button><button data-g="month">Monthly</button></div>
+          <label class="toggle"><input type="checkbox" id="cumul">Cumulative</label>
+        </div></div>
+      <div class="chart tall" id="w-timeline"><canvas id="timeline"></canvas><div class="empty">No usage in this filter</div></div>
+    </div>
+    <div class="card"><div class="chead"><h2>Tokens by type</h2></div>
+      <div class="chart" id="w-stack"><canvas id="stack"></canvas><div class="empty">No usage in this filter</div></div></div>
+    <div class="card"><div class="chead"><h2>Where the money goes</h2></div>
+      <div class="chart" id="w-costtype"><canvas id="costtype"></canvas><div class="empty">No usage in this filter</div></div></div>
+    <div class="card"><div class="chead"><h2>Cost vs tokens by model</h2></div>
+      <div class="chart" id="w-models"><canvas id="models"></canvas><div class="empty">No usage in this filter</div></div></div>
+    <div class="card"><div class="chead"><h2>Cost by project</h2></div>
+      <div class="chart" id="w-projects"><canvas id="projects"></canvas><div class="empty">No usage in this filter</div></div></div>
+    <div class="card full"><div class="chead"><h2>Each chat: tokens vs USD</h2><span class="stamp">click a dot to filter to that chat</span></div>
+      <div class="chart" id="w-scatter"><canvas id="scatter"></canvas><div class="empty">No usage in this filter</div></div></div>
+    <div class="card full"><div class="chead"><h2>Chats</h2><span class="stamp" id="chatCount"></span><span class="stamp" style="margin-left:auto">click a row to filter</span></div>
+      <div class="scroll"><table id="chats"></table></div></div>
+    <div class="card full"><div class="chead"><h2>Models</h2></div>
+      <div class="scroll"><table id="mtable"></table></div></div>
+  </div>
+
+  <footer id="foot"></footer>
+</main>
+
+<dialog id="dlg">
+  <h3>Import claude.ai chats</h3>
+  <p>claude.ai doesn't store chats on your computer, so export them:
+    <b>claude.ai → Settings → Privacy → Export data</b>. You'll get an email with a <code>.zip</code>; pick it below.</p>
+  <p>The export has no token counts, so tokens are <b>estimated</b> (~4 characters per token, each reply re-reads the chat so far) and priced as:</p>
+  <div class="row"><select class="btn" id="chatModel"></select></div>
+  <div class="row"><input type="file" id="file" accept=".zip,.json"><button class="btn primary" id="upload">Import</button></div>
+  <div class="msg" id="impMsg"></div>
+  <ul class="filelist" id="imports"></ul>
+  <div class="row" style="justify-content:flex-end"><button class="btn" id="closeDlg">Close</button></div>
+</dialog>
+<div class="toast" id="toast"></div>
+
+<script>
+/*__STATIC_DATA__*/
+(() => {
+const STATIC = window.__STATIC__ || null;
+const $ = s => document.querySelector(s);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const usd = v => '$' + (v>=1000 ? v.toLocaleString(undefined,{maximumFractionDigits:0}) : v.toFixed(v<1&&v>0?3:2));
+const tok = v => v>=1e9?(v/1e9).toFixed(2)+'B':v>=1e6?(v/1e6).toFixed(2)+'M':v>=1e3?(v/1e3).toFixed(1)+'K':String(Math.round(v));
+const perM = (c,t) => t ? '$'+(c/t*1e6).toFixed(2) : '—';
+const store = { get(k,d){try{const v=localStorage.getItem('ur.'+k);return v==null?d:JSON.parse(v)}catch(e){return d}},
+                set(k,v){try{localStorage.setItem('ur.'+k,JSON.stringify(v))}catch(e){}} };
+const toast = (t) => { const el=$('#toast'); el.textContent=t; el.classList.add('show'); clearTimeout(toast.t); toast.t=setTimeout(()=>el.classList.remove('show'),1800); };
+
+// row: 0 day,1 model,2 chat#,3 calls,4 in,5 out,6 cw,7 cr,8 $in,9 $out,10 $cw,11 $cr,12 $saved
+let D = null;
+const F = Object.assign({from:'', to:'', range:'all', sources:null, models:null, projects:null, q:'', chat:null,
+                         cacheReads:true, gran:'day', cumul:false}, store.get('filters', {}));
+F.chat = null;
+
+Chart.defaults.color = css('--muted');
+Chart.defaults.borderColor = css('--line');
+Chart.defaults.font.family = 'Inter,system-ui,sans-serif';
+Chart.defaults.plugins.legend.labels.boxWidth = 12;
+Chart.defaults.plugins.tooltip.backgroundColor = '#1f2430';
+Chart.defaults.plugins.tooltip.borderColor = css('--line2');
+Chart.defaults.plugins.tooltip.borderWidth = 1;
+Chart.defaults.animation.duration = 250;
+const KINDS = [['in','Input','--in',4,8],['out','Output','--out',5,9],['cw','Cache write','--cw',6,10],['cr','Cache read','--cr',7,11]];
+
+// ---------- data ----------
+async function load(manual){
+  if (STATIC) { D = STATIC; return afterLoad(); }
+  const b = $('#refresh'); b.classList.add('spin'); b.disabled = true;
+  try {
+    const r = await fetch('api/data', {cache:'no-store'});
+    if (!r.ok) throw new Error(r.status);
+    D = await r.json(); afterLoad();
+    if (manual) toast('Refreshed · ' + D.rows.length.toLocaleString() + ' rows');
+  } catch (e) {
+    $('#stamp').textContent = 'Could not reach the usagereader app. Is it still running?';
+  } finally { b.classList.remove('spin'); b.disabled = false; }
+}
+function afterLoad(){
+  $('#stamp').textContent = (STATIC ? 'Snapshot · ' : 'Updated ') + D.generated + ' · ' + D.files + ' log files';
+  buildMulti('source','Source', uniq(D.sessions.map(s=>s.source)));
+  buildMulti('model','Model', uniq(D.rows.map(r=>r[1])));
+  buildMulti('project','Project', uniq(D.sessions.map(s=>s.project)));
+  render();
+  footer();
+}
+const uniq = a => [...new Set(a)].sort((x,y)=>x.localeCompare(y));
+
+// ---------- filters ----------
+const keyOf = {source:'sources', model:'models', project:'projects'};
+function buildMulti(name, label, opts){
+  const el = $('#ms-'+name), k = keyOf[name], sel = F[k] ? new Set(F[k]) : null;
+  const panel = el.querySelector('.panel');
+  panel.innerHTML = `<div class="acts"><button data-a="all">All</button><button data-a="none">None</button></div>` +
+    opts.map(o=>`<label><input type="checkbox" value="${esc(o)}" ${!sel||sel.has(o)?'checked':''}>${esc(o)}</label>`).join('') ||
+    '<div class="flabel">nothing yet</div>';
+  const sum = () => {
+    const n = F[k] ? F[k].filter(v=>opts.includes(v)).length : opts.length;
+    el.querySelector('summary').innerHTML = `${label}: <b>${!F[k]||n===opts.length?'All':n===1?esc(F[k].find(v=>opts.includes(v))):n}</b> ▾`;
+  };
+  panel.onchange = () => {
+    const checked = [...panel.querySelectorAll('input:checked')].map(i=>i.value);
+    F[k] = checked.length === opts.length ? null : checked; sum(); render();
+  };
+  panel.onclick = e => {
+    const a = e.target.dataset && e.target.dataset.a; if (!a) return;
+    panel.querySelectorAll('input').forEach(i=>i.checked = a==='all');
+    panel.onchange();
+  };
+  sum();
+}
+document.addEventListener('click', e => document.querySelectorAll('details.ms[open]').forEach(d => { if (!d.contains(e.target)) d.open = false; }));
+
+function ymd(d){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+function applyRange(r){
+  F.range = r;
+  if (r === 'all') { F.from = ''; F.to = ''; }
+  else { const t = new Date(); const f = new Date(); f.setDate(t.getDate() - (+r - 1)); F.from = ymd(f); F.to = ''; }
+  syncInputs(); render();
+}
+function syncInputs(){
+  $('#from').value = F.from; $('#to').value = F.to; $('#q').value = F.q;
+  $('#cacheReads').checked = F.cacheReads; $('#cumul').checked = F.cumul;
+  document.querySelectorAll('#quick button').forEach(b=>b.classList.toggle('on', b.dataset.r===F.range));
+  document.querySelectorAll('#gran button').forEach(b=>b.classList.toggle('on', b.dataset.g===F.gran));
+  $('#chatChip').innerHTML = F.chat==null ? '' :
+    `<span class="chip"><span>Chat: ${esc(D.sessions[F.chat].title)}</span><button title="Clear">×</button></span>`;
+  const cb = $('#chatChip button'); if (cb) cb.onclick = () => { F.chat = null; render(); };
+}
+$('#quick').onclick = e => e.target.dataset.r && applyRange(e.target.dataset.r);
+$('#from').onchange = e => { F.from = e.target.value; F.range=''; render(); };
+$('#to').onchange = e => { F.to = e.target.value; F.range=''; render(); };
+$('#q').oninput = e => { F.q = e.target.value; render(); };
+$('#cacheReads').onchange = e => { F.cacheReads = e.target.checked; render(); };
+$('#cumul').onchange = e => { F.cumul = e.target.checked; render(); };
+$('#gran').onclick = e => { if (e.target.dataset.g) { F.gran = e.target.dataset.g; render(); } };
+$('#reset').onclick = () => { Object.assign(F,{from:'',to:'',range:'all',sources:null,models:null,projects:null,q:'',chat:null}); afterLoad(); };
+
+function filtered(){
+  if (F.range && F.range !== 'all') { const f = new Date(); f.setDate(f.getDate() - (+F.range - 1)); F.from = ymd(f); }
+  const q = F.q.trim().toLowerCase();
+  const src = F.sources && new Set(F.sources), mod = F.models && new Set(F.models), prj = F.projects && new Set(F.projects);
+  const okSess = D.sessions.map((s,i) =>
+    (F.chat==null || F.chat===i) && (!src || src.has(s.source)) && (!prj || prj.has(s.project)) &&
+    (!q || s.title.toLowerCase().includes(q) || s.project.toLowerCase().includes(q)));
+  return D.rows.filter(r => okSess[r[2]] && (!mod || mod.has(r[1])) &&
+    (!F.from || r[0] >= F.from) && (!F.to || r[0] <= F.to));
+}
+const tokOf = r => r[4]+r[5]+r[6]+(F.cacheReads ? r[7] : 0);
+const costOf = r => r[8]+r[9]+r[10]+r[11];
+function groupBy(rows, kf){
+  const m = new Map();
+  for (const r of rows){
+    const k = kf(r); let g = m.get(k);
+    if (!g) m.set(k, g = {k, calls:0, in:0, out:0, cw:0, cr:0, tok:0, cost:0, cIn:0, cOut:0, cCw:0, cCr:0, saved:0, models:new Set(), first:r[0], last:r[0]});
+    g.calls+=r[3]; g.in+=r[4]; g.out+=r[5]; g.cw+=r[6]; g.cr+=r[7]; g.tok+=tokOf(r); g.cost+=costOf(r);
+    g.cIn+=r[8]; g.cOut+=r[9]; g.cCw+=r[10]; g.cCr+=r[11]; g.saved+=r[12]; g.models.add(r[1]);
+    if (r[0]<g.first) g.first=r[0]; if (r[0]>g.last) g.last=r[0];
+  }
+  return [...m.values()];
+}
+function weekKey(day){ const d = new Date(day+'T00:00:00'); d.setDate(d.getDate()-((d.getDay()+6)%7)); return ymd(d); }
+
+// ---------- charts ----------
+const charts = {};
+function chart(id, cfg){ if (charts[id]) { charts[id].destroy(); } charts[id] = new Chart($('#'+id), cfg); return charts[id]; }
+function empty(id, isEmpty){ $('#w-'+id).classList.toggle('noData', isEmpty); }
+const tipUsdTok = c => c.dataset.label+': '+(c.dataset._usd ? usd(c.raw) : tok(c.raw));
+
+function render(){
+  if (!D) return;
+  syncInputs(); store.set('filters', {...F, chat:null});
+  const rows = filtered();
+  const all = groupBy(rows, ()=> 'all')[0] || {calls:0,in:0,out:0,cw:0,cr:0,tok:0,cost:0,cIn:0,cOut:0,cCw:0,cCr:0,saved:0};
+  const nChats = new Set(rows.map(r=>r[2])).size;
+  const days = new Set(rows.map(r=>r[0])).size;
+  $('#kpis').innerHTML = [
+    ['usd','Total cost', usd(all.cost), days ? usd(all.cost/days)+' / active day' : ''],
+    ['tok','Tokens', tok(all.tok), F.cacheReads ? 'incl. cache reads' : 'excl. cache reads'],
+    ['','Cost per 1M tokens', perM(all.cost, all.tok), 'blended rate'],
+    ['','API calls', all.calls.toLocaleString(), nChats.toLocaleString()+' chats'],
+    ['','Output tokens', tok(all.out), usd(all.cOut)+' of cost'],
+    ['','Saved by caching', usd(all.saved), tok(all.cr)+' cache reads'],
+  ].map(([c,l,v,s])=>`<div class="kpi ${c}"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join('');
+
+  // timeline
+  const kf = F.gran==='month' ? r=>r[0].slice(0,7) : F.gran==='week' ? r=>weekKey(r[0]) : r=>r[0];
+  let tl = groupBy(rows, kf).sort((a,b)=>a.k<b.k?-1:1);
+  if (F.gran==='day' && tl.length > 1) {   // fill gaps so quiet days show as zero
+    const map = new Map(tl.map(g=>[g.k,g])), out = [];
+    for (let d=new Date(tl[0].k+'T00:00:00'), end=tl[tl.length-1].k; ymd(d)<=end && out.length<3700; d.setDate(d.getDate()+1))
+      out.push(map.get(ymd(d)) || {k:ymd(d), cost:0, tok:0});
+    tl = out;
+  }
+  let cc=0, ct=0;
+  const tlCost = tl.map(g => F.cumul ? (cc+=g.cost) : g.cost), tlTok = tl.map(g => F.cumul ? (ct+=g.tok) : g.tok);
+  empty('timeline', !tl.length);
+  chart('timeline', {data:{labels:tl.map(g=>g.k), datasets:[
+      {type:F.cumul?'line':'bar', label:'USD', _usd:true, data:tlCost, backgroundColor:css('--usd')+'cc', borderColor:css('--usd'), borderRadius:4, yAxisID:'y', fill:false, pointRadius:F.cumul?0:undefined, order:2},
+      {type:'line', label:'Tokens', data:tlTok, borderColor:css('--tok'), backgroundColor:css('--tok'), yAxisID:'y1', tension:.3, pointRadius:tl.length>60?0:3, borderWidth:2, order:1}]},
+    options:{maintainAspectRatio:false, interaction:{mode:'index', intersect:false},
+      scales:{x:{grid:{display:false}, ticks:{maxRotation:0, autoSkipPadding:16}},
+              y:{beginAtZero:true, title:{display:true,text:'USD'}, ticks:{callback:usd}},
+              y1:{beginAtZero:true, position:'right', title:{display:true,text:'Tokens'}, grid:{drawOnChartArea:false}, ticks:{callback:tok}}},
+      plugins:{tooltip:{callbacks:{label:tipUsdTok, afterBody:it=>{const i=it[0].dataIndex; return 'Rate: '+perM(tlCost[i]-(F.cumul&&i?tlCost[i-1]:0), tlTok[i]-(F.cumul&&i?tlTok[i-1]:0))+' / 1M';}}}}}});
+
+  // tokens by type (stacked, same buckets)
+  const kinds = KINDS.filter(k => k[0]!=='cr' || F.cacheReads);
+  const tg = groupBy(rows, kf).sort((a,b)=>a.k<b.k?-1:1);
+  empty('stack', !tg.length);
+  chart('stack', {type:'bar', data:{labels:tg.map(g=>g.k), datasets:kinds.map(([k,l,c])=>({label:l, data:tg.map(g=>g[k]), backgroundColor:css(c)}))},
+    options:{maintainAspectRatio:false, scales:{x:{stacked:true, grid:{display:false}, ticks:{maxRotation:0, autoSkipPadding:16}}, y:{stacked:true, ticks:{callback:tok}}},
+      plugins:{tooltip:{mode:'index', intersect:false, callbacks:{label:c=>c.dataset.label+': '+tok(c.raw)}}}}});
+
+  // cost by token type
+  const ct4 = [all.cIn, all.cOut, all.cCw, all.cCr];
+  empty('costtype', !all.cost);
+  chart('costtype', {type:'doughnut', data:{labels:KINDS.map(k=>k[1]), datasets:[{data:ct4, backgroundColor:KINDS.map(k=>css(k[2])), borderColor:css('--panel'), borderWidth:3}]},
+    options:{maintainAspectRatio:false, cutout:'62%', plugins:{legend:{position:'right'},
+      tooltip:{callbacks:{label:c=>`${c.label}: ${usd(c.raw)} (${all.cost?(c.raw/all.cost*100).toFixed(1):0}%) · ${tok([all.in,all.out,all.cw,all.cr][c.dataIndex])} tokens`}}}}});
+
+  // models
+  const mg = groupBy(rows, r=>r[1]).sort((a,b)=>b.cost-a.cost).slice(0,12);
+  empty('models', !mg.length);
+  chart('models', {type:'bar', data:{labels:mg.map(g=>g.k), datasets:[
+      {label:'USD', _usd:true, data:mg.map(g=>g.cost), backgroundColor:css('--usd')+'cc', xAxisID:'x', borderRadius:4},
+      {label:'Tokens', data:mg.map(g=>g.tok), backgroundColor:css('--tok')+'cc', xAxisID:'x1', borderRadius:4}]},
+    options:{indexAxis:'y', maintainAspectRatio:false,
+      scales:{x:{beginAtZero:true, ticks:{callback:usd}}, x1:{beginAtZero:true, position:'top', grid:{drawOnChartArea:false}, ticks:{callback:tok}}, y:{grid:{display:false}}},
+      plugins:{tooltip:{callbacks:{label:tipUsdTok}}},
+      onClick:(e,els)=>{ if(els.length){ F.models=[mg[els[0].index].k]; afterLoad(); } }}});
+
+  // projects
+  const pg = groupBy(rows, r=>D.sessions[r[2]].project).sort((a,b)=>b.cost-a.cost).slice(0,12);
+  empty('projects', !pg.length);
+  chart('projects', {type:'bar', data:{labels:pg.map(g=>g.k), datasets:[{label:'USD', _usd:true, data:pg.map(g=>g.cost), backgroundColor:css('--accent')+'cc', borderRadius:4}]},
+    options:{indexAxis:'y', maintainAspectRatio:false, scales:{x:{beginAtZero:true, ticks:{callback:usd}}, y:{grid:{display:false}}},
+      plugins:{legend:{display:false}, tooltip:{callbacks:{label:c=>usd(c.raw)+' · '+tok(pg[c.dataIndex].tok)+' tokens'}}},
+      onClick:(e,els)=>{ if(els.length){ F.projects=[pg[els[0].index].k]; afterLoad(); } }}});
+
+  // chats
+  const cg = groupBy(rows, r=>r[2]);
+  empty('scatter', !cg.length);
+  chart('scatter', {type:'scatter', data:{datasets:[
+      {label:'Claude Code', data:cg.filter(g=>D.sessions[g.k].source!=='claude.ai').map(g=>({x:g.tok,y:g.cost,i:g.k})), backgroundColor:css('--usd')+'bb', pointRadius:5, pointHoverRadius:8},
+      {label:'claude.ai (est.)', data:cg.filter(g=>D.sessions[g.k].source==='claude.ai').map(g=>({x:g.tok,y:g.cost,i:g.k})), backgroundColor:css('--warn')+'bb', pointRadius:5, pointHoverRadius:8}]},
+    options:{maintainAspectRatio:false,
+      scales:{x:{beginAtZero:true, title:{display:true,text:'Tokens'}, ticks:{callback:tok}}, y:{beginAtZero:true, title:{display:true,text:'USD'}, ticks:{callback:usd}}},
+      plugins:{tooltip:{callbacks:{label:c=>`${D.sessions[c.raw.i].title.slice(0,60)} · ${tok(c.raw.x)} · ${usd(c.raw.y)}`}}},
+      onClick:(e,els)=>{ if(els.length){ const p=charts.scatter.data.datasets[els[0].datasetIndex].data[els[0].index]; F.chat=p.i; render(); } }}});
+  chatTable(cg);
+  modelTable(groupBy(rows, r=>r[1]));
+}
+
+// ---------- tables ----------
+const sortState = store.get('sort', {chats:['cost',false], mtable:['cost',false]});
+function sortRows(id, list, getters){
+  const [k, asc] = sortState[id]; const g = getters[k];
+  return list.sort((a,b)=>{ const x=g(a), y=g(b); return (x<y?-1:x>y?1:0)*(asc?1:-1); });
+}
+function header(id, cols){
+  return '<thead><tr>'+cols.map(([k,l,cls])=>`<th data-k="${k}" class="${cls||''} ${sortState[id][0]===k?'sorted'+(sortState[id][1]?' asc':''):''}">${l}</th>`).join('')+'</tr></thead>';
+}
+function bindSort(id){
+  $('#'+id+' thead').onclick = e => { const k = e.target.dataset.k; if (!k) return;
+    sortState[id] = [k, sortState[id][0]===k ? !sortState[id][1] : (k==='title'||k==='k'||k==='project')];
+    store.set('sort', sortState); render(); };
+}
+function chatTable(cg){
+  const S = D.sessions;
+  const get = {title:g=>S[g.k].title.toLowerCase(), project:g=>S[g.k].project, source:g=>S[g.k].source, last:g=>g.last,
+               calls:g=>g.calls, tok:g=>g.tok, cost:g=>g.cost, rate:g=>g.tok?g.cost/g.tok:0};
+  const list = sortRows('chats', cg, get).slice(0, 500);
+  $('#chatCount').textContent = cg.length.toLocaleString() + ' chats' + (cg.length>500?' (top 500 shown)':'');
+  $('#chats').innerHTML = header('chats', [['title','Chat','l'],['project','Project','l'],['source','Source','l'],['last','Last active'],
+      ['calls','Calls'],['tok','Tokens'],['cost','USD'],['rate','$/1M']]) + '<tbody>' +
+    list.map(g=>{ const s=S[g.k]; return `<tr data-i="${g.k}" class="${F.chat===g.k?'sel':''}"><td class="l title" title="${esc(s.title)}">${esc(s.title)}</td>
+      <td class="l">${esc(s.project)}</td><td class="l"><span class="tag ${s.source==='claude.ai'?'est':''}">${esc(s.source)}${s.source==='claude.ai'?' · est.':''}</span></td>
+      <td>${g.last}</td><td>${g.calls.toLocaleString()}</td><td>${tok(g.tok)}</td><td class="usdc">${usd(g.cost)}</td><td>${perM(g.cost,g.tok)}</td></tr>`; }).join('') + '</tbody>';
+  $('#chats tbody').onclick = e => { const tr = e.target.closest('tr'); if (!tr) return; const i=+tr.dataset.i; F.chat = F.chat===i ? null : i; render(); window.scrollTo({top:0,behavior:'smooth'}); };
+  bindSort('chats');
+}
+function modelTable(mg){
+  const get = {k:g=>g.k, calls:g=>g.calls, in:g=>g.in, out:g=>g.out, cw:g=>g.cw, cr:g=>g.cr, tok:g=>g.tok, cost:g=>g.cost, rate:g=>g.tok?g.cost/g.tok:0};
+  const list = sortRows('mtable', mg, get);
+  $('#mtable').innerHTML = header('mtable', [['k','Model','l'],['calls','Calls'],['in','Input'],['out','Output'],['cw','Cache write'],['cr','Cache read'],['tok','Tokens'],['cost','USD'],['rate','$/1M']]) +
+    '<tbody>' + list.map(g=>`<tr data-m="${esc(g.k)}"><td class="l">${esc(g.k)}</td><td>${g.calls.toLocaleString()}</td><td>${tok(g.in)}</td><td>${tok(g.out)}</td><td>${tok(g.cw)}</td><td>${tok(g.cr)}</td><td>${tok(g.tok)}</td><td class="usdc">${usd(g.cost)}</td><td>${perM(g.cost,g.tok)}</td></tr>`).join('') + '</tbody>';
+  $('#mtable tbody').onclick = e => { const tr = e.target.closest('tr'); if (!tr) return; F.models = [tr.dataset.m]; afterLoad(); };
+  bindSort('mtable');
+}
+
+function footer(){
+  const unk = D.unknown_models.length ? `<br><span style="color:var(--warn)">No price for: ${D.unknown_models.map(esc).join(', ')} (counted as $0; use --prices).</span>` : '';
+  $('#foot').innerHTML = `Reading ${D.files} files from: ${D.roots.map(r=>'<code>'+esc(r)+'</code>').join(', ') || 'no Claude Code folders found'}` +
+    (D.imports.length ? `<br>claude.ai imports (estimated, priced as <code>${esc(D.chat_model)}</code>): ${D.imports.map(esc).join(', ')}` : '') + unk +
+    `<br>Costs are API list-price equivalents. On a Pro/Max subscription this is what the usage would cost on the API, not what you pay. usagereader v${esc(D.version)}`;
+}
+
+// ---------- refresh / import ----------
+let timer = null;
+function setAuto(sec){ clearInterval(timer); timer = sec ? setInterval(()=>{ if (!document.hidden) load(false); }, sec*1000) : null; store.set('auto', sec); }
+if (STATIC) document.querySelectorAll('.live-only').forEach(e=>e.style.display='none');
+else {
+  $('#refresh').onclick = () => load(true);
+  const a = store.get('auto', 30); $('#auto').value = String(a); setAuto(+a);
+  $('#auto').onchange = e => setAuto(+e.target.value);
+  document.addEventListener('keydown', e => { if (e.key==='r' && !e.ctrlKey && !e.metaKey && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) load(true); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && +$('#auto').value) load(false); });
+
+  const post = (url, body, type) => fetch(url, {method:'POST', headers:{'X-Usagereader':'1', 'Content-Type':type||'application/octet-stream'}, body});
+  function importsList(){
+    $('#imports').innerHTML = D.imports.map(n=>`<li><span>${esc(n)}</span><button class="btn" data-n="${esc(n)}">Remove</button></li>`).join('');
+    $('#chatModel').innerHTML = D.price_models.map(m=>`<option ${m===D.chat_model?'selected':''}>${esc(m)}</option>`).join('');
+  }
+  $('#importBtn').onclick = () => { importsList(); $('#impMsg').textContent=''; $('#dlg').showModal(); };
+  $('#closeDlg').onclick = () => $('#dlg').close();
+  $('#chatModel').onchange = async e => { await post('api/settings', JSON.stringify({chat_model:e.target.value}), 'application/json'); await load(false); importsList(); };
+  $('#imports').onclick = async e => { const n = e.target.dataset.n; if (!n) return;
+    await post('api/import/delete?name='+encodeURIComponent(n), ''); await load(false); importsList(); };
+  $('#upload').onclick = async () => {
+    const f = $('#file').files[0], m = $('#impMsg');
+    if (!f) { m.className='msg err'; m.textContent='Choose your export .zip first.'; return; }
+    m.className='msg'; m.textContent='Importing…';
+    const r = await post('api/import?name='+encodeURIComponent(f.name), f);
+    const j = await r.json().catch(()=>({error:'Import failed.'}));
+    if (!r.ok || j.error) { m.className='msg err'; m.textContent=j.error||'Import failed.'; return; }
+    m.className='msg ok'; m.textContent=`Imported ${j.chats} chats (${j.replies} replies).`;
+    await load(false); importsList();
+  };
+}
+load(false);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,52 @@
+name: Build executables
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+    paths: ["usagereader.py", "dashboard.html", "ClaudeUsage.spec", "vendor/**", ".github/workflows/build.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: ClaudeUsage-windows.exe
+            bin: dist/ClaudeUsage.exe
+          - os: macos-latest
+            asset: ClaudeUsage-macos
+            bin: dist/ClaudeUsage
+          - os: ubuntu-latest
+            asset: ClaudeUsage-linux
+            bin: dist/ClaudeUsage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyinstaller==6.22.3
+      - run: pyinstaller --noconfirm ClaudeUsage.spec
+      - name: Smoke test
+        run: |
+          ${{ matrix.bin }} --version
+          ${{ matrix.bin }} daily
+        shell: bash
+      - name: Rename
+        run: mv ${{ matrix.bin }} dist/${{ matrix.asset }}
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ matrix.asset }}
